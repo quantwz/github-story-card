@@ -11,8 +11,8 @@ from typing import Any
 GRAPHQL_ENDPOINT = "https://api.github.com/graphql"
 REST_API_BASE = "https://api.github.com"
 
-RATE_LIMIT_BUFFER = 100
-RATE_LIMIT_SLEEP = 60
+RATE_LIMIT_THRESHOLD = 10
+RATE_LIMIT_BACKOFF = 30
 
 
 class GitHubAPI:
@@ -26,16 +26,41 @@ class GitHubAPI:
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         }
+        self._last_core_remaining: int | None = None
+        self._last_search_remaining: int | None = None
 
-    def _check_rate_limit(self, response: requests.Response) -> None:
-        """Check rate limit and sleep if needed."""
+    def _check_rate_limit(self, response: requests.Response, is_search: bool = False) -> None:
+        """
+        Check rate limit and sleep only if truly exhausted.
+        
+        Only backs off on 403/429 responses or when remaining is near 0.
+        """
         remaining = response.headers.get("X-RateLimit-Remaining")
-        if remaining and int(remaining) < RATE_LIMIT_BUFFER:
+        if remaining:
+            remaining_int = int(remaining)
+            if is_search:
+                self._last_search_remaining = remaining_int
+            else:
+                self._last_core_remaining = remaining_int
+
+            if remaining_int <= RATE_LIMIT_THRESHOLD:
+                reset_time = response.headers.get("X-RateLimit-Reset")
+                if reset_time:
+                    sleep_time = max(1, int(reset_time) - int(time.time()) + 1)
+                    resource = "search" if is_search else "core"
+                    print(f"\n  Rate limit exhausted ({resource}), sleeping {sleep_time}s...")
+                    time.sleep(min(sleep_time, RATE_LIMIT_BACKOFF))
+
+    def _handle_rate_limit_error(self, response: requests.Response) -> bool:
+        """Handle 403/429 rate limit errors. Returns True if should retry."""
+        if response.status_code in (403, 429):
             reset_time = response.headers.get("X-RateLimit-Reset")
             if reset_time:
                 sleep_time = max(1, int(reset_time) - int(time.time()) + 1)
-                print(f"  Rate limit low, sleeping {sleep_time}s...")
-                time.sleep(min(sleep_time, RATE_LIMIT_SLEEP))
+                print(f"\n  Rate limited (HTTP {response.status_code}), sleeping {sleep_time}s...")
+                time.sleep(min(sleep_time, RATE_LIMIT_BACKOFF))
+                return True
+        return False
 
     def _query(self, query: str, variables: dict | None = None) -> dict:
         """Execute a GraphQL query."""
@@ -49,6 +74,15 @@ class GitHubAPI:
             json=payload,
             timeout=30,
         )
+        
+        if self._handle_rate_limit_error(response):
+            response = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=self.headers,
+                json=payload,
+                timeout=30,
+            )
+        
         self._check_rate_limit(response)
         response.raise_for_status()
 
@@ -59,7 +93,7 @@ class GitHubAPI:
         return result["data"]
 
     def _rest_get(
-        self, endpoint: str, params: dict | None = None
+        self, endpoint: str, params: dict | None = None, is_search: bool = False
     ) -> tuple[Any, dict[str, str]]:
         """
         Execute a REST API GET request.
@@ -73,9 +107,21 @@ class GitHubAPI:
             params=params,
             timeout=30,
         )
-        self._check_rate_limit(response)
+        
+        if self._handle_rate_limit_error(response):
+            response = requests.get(
+                url,
+                headers=self.headers,
+                params=params,
+                timeout=30,
+            )
+        
+        self._check_rate_limit(response, is_search=is_search)
 
         if response.status_code == 409:
+            return None, {}
+        
+        if response.status_code == 422:
             return None, {}
 
         response.raise_for_status()
@@ -90,7 +136,8 @@ class GitHubAPI:
         return response.json(), links
 
     def _rest_get_paginated(
-        self, endpoint: str, params: dict | None = None, max_pages: int = 100
+        self, endpoint: str, params: dict | None = None, max_pages: int = 100,
+        is_search: bool = False
     ) -> list[Any]:
         """Fetch all pages of a REST endpoint."""
         all_items = []
@@ -98,7 +145,7 @@ class GitHubAPI:
         params.setdefault("per_page", 100)
 
         for _ in range(max_pages):
-            data, links = self._rest_get(endpoint, params)
+            data, links = self._rest_get(endpoint, params, is_search=is_search)
 
             if data is None:
                 break
@@ -276,18 +323,21 @@ class GitHubAPI:
         """
         print(f"  Fetching owned repositories...")
 
-        viewer_data = self._query(
-            """
-            query {
-              viewer {
-                login
-                avatarUrl
-              }
+        viewer_query = """
+        query {
+          viewer {
+            login
+            avatarUrl
+            repositories(ownerAffiliations: [OWNER]) {
+              totalCount
             }
-            """
-        )
+          }
+        }
+        """
+        viewer_data = self._query(viewer_query)
         viewer_login = viewer_data["viewer"]["login"]
         avatar_url = viewer_data["viewer"]["avatarUrl"]
+        total_owned_count = viewer_data["viewer"]["repositories"]["totalCount"]
 
         if viewer_login.lower() != username.lower():
             print(
@@ -296,17 +346,25 @@ class GitHubAPI:
             )
             username = viewer_login
 
-        repos = self._fetch_owned_repos(username)
-        print(f"  Found {len(repos)} owned repositories")
+        repos, accessible_count = self._fetch_owned_repos_with_count(username)
+        
+        if accessible_count < total_owned_count:
+            print(
+                f"  Warning: Token can only access {accessible_count} of "
+                f"{total_owned_count} owned repos. Using a fine-grained token "
+                f"limited to selected repos? Stats will be incomplete."
+            )
+        
+        print(f"  Found {len(repos)} accessible owned repositories")
 
-        from_date = f"{year}-01-01T00:00:00Z"
-        to_date = f"{year}-12-31T23:59:59Z"
+        year_start = f"{year}-01-01T00:00:00Z"
+        year_end = f"{year}-12-31T23:59:59Z"
+        year_start_dt = datetime(year, 1, 1)
 
         all_commit_shas: set[str] = set()
         commit_dates: list[str] = []
         language_bytes: dict[str, int] = {}
         total_stars = 0
-        total_prs = 0
         repos_with_activity = 0
 
         for i, repo in enumerate(repos):
@@ -315,39 +373,42 @@ class GitHubAPI:
             is_private = repo["private"]
 
             print(
-                f"  Processing repo {i + 1}/{len(repos)}"
+                f"  [{i + 1}/{len(repos)}] Scanning branches"
                 + (" (private)" if is_private else "")
                 + "...",
-                end="\r",
+                end="",
+                flush=True,
             )
 
-            commits = self._fetch_repo_commits(owner, repo_name, from_date, to_date)
+            repo_commits = self._fetch_repo_commits_all_branches(
+                owner, repo_name, year_start, year_end, year_start_dt
+            )
 
             new_commits = 0
-            for commit in commits:
+            for commit in repo_commits:
                 sha = commit["sha"]
                 if sha not in all_commit_shas:
                     all_commit_shas.add(sha)
                     new_commits += 1
-
                     commit_date = commit["commit"]["committer"]["date"][:10]
                     commit_dates.append(commit_date)
 
             if new_commits > 0:
                 repos_with_activity += 1
-
                 if repo.get("language"):
                     lang = repo["language"]
                     size = repo.get("size", 1000)
                     language_bytes[lang] = language_bytes.get(lang, 0) + size
 
             total_stars += repo.get("stargazers_count", 0)
+            print(f" {new_commits} commits")
 
-            prs = self._fetch_repo_prs_count(owner, repo_name, year)
-            total_prs += prs
-
-        print(f"\n  Processed {len(repos)} repos, {repos_with_activity} had activity")
+        print(f"  Processed {len(repos)} repos, {repos_with_activity} had activity")
         print(f"  Total unique commits: {len(all_commit_shas)}")
+
+        print(f"  Counting PRs...", end="", flush=True)
+        total_prs = self._fetch_user_prs_count(username, year)
+        print(f" {total_prs} PRs")
 
         contribution_days = self._build_contribution_days(commit_dates, year)
 
@@ -368,10 +429,15 @@ class GitHubAPI:
             "reviews": 0,
         }
 
-    def _fetch_owned_repos(self, username: str) -> list[dict]:
-        """Fetch all repositories owned by the user with pagination."""
+    def _fetch_owned_repos_with_count(self, username: str) -> tuple[list[dict], int]:
+        """
+        Fetch all repositories owned by the user with pagination.
+        
+        Returns (repos_list, total_accessible_count).
+        """
         repos: list[dict] = []
         cursor = None
+        total_accessible = 0
 
         while True:
             query = """
@@ -383,6 +449,7 @@ class GitHubAPI:
                   ownerAffiliations: [OWNER],
                   orderBy: {field: UPDATED_AT, direction: DESC}
                 ) {
+                  totalCount
                   pageInfo {
                     hasNextPage
                     endCursor
@@ -402,6 +469,9 @@ class GitHubAPI:
 
             data = self._query(query, {"username": username, "cursor": cursor})
             repo_data = data["user"]["repositories"]
+            
+            if cursor is None:
+                total_accessible = repo_data["totalCount"]
 
             for node in repo_data["nodes"]:
                 repos.append(
@@ -423,36 +493,98 @@ class GitHubAPI:
                 break
             cursor = repo_data["pageInfo"]["endCursor"]
 
-        return repos
+        return repos, total_accessible
 
-    def _fetch_repo_commits(
-        self, owner: str, repo: str, since: str, until: str
+    def _fetch_repo_commits_all_branches(
+        self, owner: str, repo: str, since: str, until: str, year_start_dt: datetime
     ) -> list[dict]:
         """
-        Fetch all commits in a repo within the date range.
+        Fetch all commits in a repo within the date range, across all branches.
         
-        Uses REST API which returns commits from all branches by default.
-        Handles empty repos (409) gracefully.
+        Lists branches, skips those with head commit older than year start,
+        fetches commits per branch with sha=<branch>, de-duplicates by SHA.
+        """
+        branches = self._fetch_repo_branches(owner, repo)
+        if not branches:
+            return []
+
+        all_commits: dict[str, dict] = {}
+        branches_scanned = 0
+        branches_skipped = 0
+
+        for branch in branches:
+            branch_name = branch["name"]
+            head_sha = branch.get("commit", {}).get("sha")
+            
+            if head_sha and self._is_commit_before_date(owner, repo, head_sha, year_start_dt):
+                branches_skipped += 1
+                continue
+
+            branches_scanned += 1
+            
+            try:
+                commits = self._rest_get_paginated(
+                    f"/repos/{owner}/{repo}/commits",
+                    params={
+                        "sha": branch_name,
+                        "since": since,
+                        "until": until,
+                        "per_page": 100,
+                    },
+                    max_pages=20,
+                )
+                for commit in commits:
+                    sha = commit["sha"]
+                    if sha not in all_commits:
+                        all_commits[sha] = commit
+            except requests.HTTPError:
+                continue
+
+        return list(all_commits.values())
+
+    def _fetch_repo_branches(self, owner: str, repo: str) -> list[dict]:
+        """Fetch all branches for a repository."""
+        try:
+            branches = self._rest_get_paginated(
+                f"/repos/{owner}/{repo}/branches",
+                params={"per_page": 100},
+                max_pages=10,
+            )
+            return branches
+        except requests.HTTPError:
+            return []
+
+    def _is_commit_before_date(
+        self, owner: str, repo: str, sha: str, cutoff: datetime
+    ) -> bool:
+        """
+        Check if a commit's date is before the cutoff.
+        
+        Used to skip branches whose head is older than the year start.
         """
         try:
-            commits = self._rest_get_paginated(
-                f"/repos/{owner}/{repo}/commits",
-                params={"since": since, "until": until, "per_page": 100},
-                max_pages=50,
-            )
-            return commits
-        except requests.HTTPError as e:
-            if e.response.status_code == 409:
-                return []
-            raise
+            data, _ = self._rest_get(f"/repos/{owner}/{repo}/commits/{sha}")
+            if data and "commit" in data:
+                date_str = data["commit"]["committer"]["date"]
+                commit_date = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                return commit_date.replace(tzinfo=None) < cutoff
+        except (requests.HTTPError, KeyError, ValueError):
+            pass
+        return False
 
-    def _fetch_repo_prs_count(self, owner: str, repo: str, year: int) -> int:
-        """Count PRs opened in the repo during the year."""
-        query = f"repo:{owner}/{repo} is:pr created:{year}-01-01..{year}-12-31"
+    def _fetch_user_prs_count(self, username: str, year: int) -> int:
+        """
+        Count all PRs opened by the user (or in their repos) during the year.
+        
+        Uses a single search query to avoid per-repo rate limits.
+        """
+        query = f"user:{username} is:pr created:{year}-01-01..{year}-12-31"
 
         try:
             data, _ = self._rest_get(
-                "/search/issues", params={"q": query, "per_page": 1}
+                "/search/issues",
+                params={"q": query, "per_page": 1},
+                is_search=True,
             )
             if data:
                 return data.get("total_count", 0)
@@ -477,7 +609,10 @@ class GitHubAPI:
         contribution_days = []
         start_date = datetime(year, 1, 1)
 
-        for day_offset in range(365 + (1 if year % 4 == 0 else 0)):
+        is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+        days_in_year = 366 if is_leap else 365
+
+        for day_offset in range(days_in_year):
             date = start_date + timedelta(days=day_offset)
             if date.year != year:
                 break

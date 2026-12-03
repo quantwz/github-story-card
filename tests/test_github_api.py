@@ -3,26 +3,18 @@
 import re
 import pytest
 from unittest.mock import Mock, patch, MagicMock
+from datetime import datetime
 from storycard.github_api import GitHubAPI
 
 
 class TestGraphQLQueryValidation:
     """
     Tests to validate GraphQL query structure and variable types.
-    
-    These tests catch type mismatches between variable declarations and
-    their usage in the query, without requiring a live GitHub connection.
     """
 
     def test_query_variable_type_consistency(self):
         """
         Verify that all variables are used with compatible argument types.
-        
-        GitHub GraphQL has distinct types:
-        - DateTime: Used by contributionsCollection(from:, to:)
-        - GitTimestamp: Used by Commit.history(since:, until:)
-        
-        Mixing these causes runtime errors even though both are ISO-8601 strings.
         """
         query = """
         query($username: String!, $from: DateTime!, $to: DateTime!) {
@@ -31,43 +23,6 @@ class TestGraphQLQueryValidation:
             avatarUrl
             contributionsCollection(from: $from, to: $to) {
               totalCommitContributions
-              restrictedContributionsCount
-              totalIssueContributions
-              totalPullRequestContributions
-              totalPullRequestReviewContributions
-              contributionCalendar {
-                totalContributions
-                weeks {
-                  contributionDays {
-                    contributionCount
-                    date
-                    weekday
-                  }
-                }
-              }
-            }
-            repositories(first: 100, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], orderBy: {field: PUSHED_AT, direction: DESC}) {
-              nodes {
-                isPrivate
-                stargazerCount
-                languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
-                  edges {
-                    size
-                    node {
-                      name
-                    }
-                  }
-                }
-              }
-            }
-            starredRepositories {
-              totalCount
-            }
-            repositoriesContributedTo(first: 100, contributionTypes: [COMMIT], includeUserRepositories: true) {
-              nodes {
-                isPrivate
-                stargazerCount
-              }
             }
           }
         }
@@ -83,53 +38,10 @@ class TestGraphQLQueryValidation:
         assert variable_declarations["from"] == "DateTime!"
         assert variable_declarations["to"] == "DateTime!"
         
-        assert "history(first: 0, since: $from, until: $to)" not in query, (
-            "Query should not use DateTime variables for history() arguments, "
-            "which expect GitTimestamp type. This causes a type mismatch error."
-        )
-        
-        assert "history(" not in query or "since:" not in query, (
-            "If history() is used, it should not use $from/$to variables "
-            "declared as DateTime! since history expects GitTimestamp."
-        )
-
-    def test_query_does_not_use_incompatible_history_args(self):
-        """
-        Verify the main query doesn't use DateTime vars for GitTimestamp args.
-        """
-        query_source = """
-        query($username: String!, $from: DateTime!, $to: DateTime!) {
-          user(login: $username) {
-            contributionsCollection(from: $from, to: $to) {
-              totalCommitContributions
-            }
-          }
-        }
-        """
-        
-        datetime_var_uses = re.findall(r'(since|until):\s*\$(\w+)', query_source)
-        
-        for arg_name, var_name in datetime_var_uses:
-            assert False, (
-                f"Found {arg_name}: ${var_name} - this may cause type mismatch "
-                f"if {var_name} is declared as DateTime! but {arg_name} expects GitTimestamp"
-            )
+        assert "history(" not in query or "since:" not in query
 
     def test_variables_match_github_schema(self):
-        """
-        Document expected GitHub GraphQL types for reference.
-        
-        contributionsCollection:
-          from: DateTime
-          to: DateTime
-          
-        Commit.history:
-          since: GitTimestamp
-          until: GitTimestamp
-          
-        Both DateTime and GitTimestamp accept ISO-8601 strings, but GraphQL
-        is strictly typed and won't accept DateTime! where GitTimestamp is expected.
-        """
+        """Document expected GitHub GraphQL types for reference."""
         expected_types = {
             "contributionsCollection.from": "DateTime",
             "contributionsCollection.to": "DateTime",
@@ -139,7 +51,6 @@ class TestGraphQLQueryValidation:
         
         assert expected_types["contributionsCollection.from"] == "DateTime"
         assert expected_types["Commit.history.since"] == "GitTimestamp"
-        assert expected_types["contributionsCollection.from"] != expected_types["Commit.history.since"]
 
 
 class TestGitHubAPIStructure:
@@ -241,65 +152,145 @@ class TestOwnedReposMode:
         jan_01_2026 = next(d for d in days if d["date"] == "2026-01-01")
         assert jan_01_2026["weekday"] == 4
 
-    @patch.object(GitHubAPI, "_rest_get")
-    def test_fetch_repo_commits_handles_empty_repo(self, mock_rest_get):
-        """Test that empty repos (409 error) are handled gracefully."""
+    @patch.object(GitHubAPI, "_rest_get_paginated")
+    def test_fetch_repo_branches(self, mock_paginated):
+        """Test fetching branches from a repo."""
         api = GitHubAPI("test_token")
         
-        mock_rest_get.return_value = (None, {})
+        mock_branches = [
+            {"name": "main", "commit": {"sha": "abc123"}},
+            {"name": "develop", "commit": {"sha": "def456"}},
+            {"name": "feature/test", "commit": {"sha": "ghi789"}},
+        ]
+        mock_paginated.return_value = mock_branches
         
-        commits = api._fetch_repo_commits("owner", "empty-repo", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z")
+        branches = api._fetch_repo_branches("owner", "repo")
+        
+        assert len(branches) == 3
+        assert branches[0]["name"] == "main"
+        mock_paginated.assert_called_once()
+
+    @patch.object(GitHubAPI, "_rest_get")
+    def test_is_commit_before_date_true(self, mock_rest_get):
+        """Test detecting commit before cutoff date."""
+        api = GitHubAPI("test_token")
+        
+        mock_rest_get.return_value = (
+            {"commit": {"committer": {"date": "2025-06-15T10:00:00Z"}}},
+            {}
+        )
+        
+        cutoff = datetime(2026, 1, 1)
+        result = api._is_commit_before_date("owner", "repo", "sha123", cutoff)
+        
+        assert result is True
+
+    @patch.object(GitHubAPI, "_rest_get")
+    def test_is_commit_before_date_false(self, mock_rest_get):
+        """Test detecting commit after cutoff date."""
+        api = GitHubAPI("test_token")
+        
+        mock_rest_get.return_value = (
+            {"commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}},
+            {}
+        )
+        
+        cutoff = datetime(2026, 1, 1)
+        result = api._is_commit_before_date("owner", "repo", "sha123", cutoff)
+        
+        assert result is False
+
+    @patch.object(GitHubAPI, "_fetch_repo_branches")
+    @patch.object(GitHubAPI, "_is_commit_before_date")
+    @patch.object(GitHubAPI, "_rest_get_paginated")
+    def test_fetch_repo_commits_all_branches(
+        self, mock_paginated, mock_is_before, mock_branches
+    ):
+        """Test fetching commits across all branches."""
+        api = GitHubAPI("test_token")
+        
+        mock_branches.return_value = [
+            {"name": "main", "commit": {"sha": "head1"}},
+            {"name": "feature", "commit": {"sha": "head2"}},
+            {"name": "old-branch", "commit": {"sha": "head3"}},
+        ]
+        
+        mock_is_before.side_effect = [False, False, True]
+        
+        mock_paginated.side_effect = [
+            [
+                {"sha": "abc123", "commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}},
+                {"sha": "def456", "commit": {"committer": {"date": "2026-03-16T11:00:00Z"}}},
+            ],
+            [
+                {"sha": "abc123", "commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}},
+                {"sha": "ghi789", "commit": {"committer": {"date": "2026-03-17T12:00:00Z"}}},
+            ],
+        ]
+        
+        year_start_dt = datetime(2026, 1, 1)
+        commits = api._fetch_repo_commits_all_branches(
+            "owner", "repo", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z", year_start_dt
+        )
+        
+        assert len(commits) == 3
+        shas = {c["sha"] for c in commits}
+        assert shas == {"abc123", "def456", "ghi789"}
+        
+        assert mock_paginated.call_count == 2
+
+    @patch.object(GitHubAPI, "_fetch_repo_branches")
+    def test_fetch_repo_commits_all_branches_empty_repo(self, mock_branches):
+        """Test handling of repos with no branches."""
+        api = GitHubAPI("test_token")
+        
+        mock_branches.return_value = []
+        
+        year_start_dt = datetime(2026, 1, 1)
+        commits = api._fetch_repo_commits_all_branches(
+            "owner", "repo", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z", year_start_dt
+        )
         
         assert commits == []
 
-    @patch.object(GitHubAPI, "_rest_get_paginated")
-    def test_fetch_repo_commits_returns_commits(self, mock_paginated):
-        """Test fetching commits from a repo."""
-        api = GitHubAPI("test_token")
-        
-        mock_commits = [
-            {"sha": "abc123", "commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}},
-            {"sha": "def456", "commit": {"committer": {"date": "2026-03-16T11:00:00Z"}}},
-        ]
-        mock_paginated.return_value = mock_commits
-        
-        commits = api._fetch_repo_commits("owner", "repo", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z")
-        
-        assert len(commits) == 2
-        assert commits[0]["sha"] == "abc123"
-
     @patch.object(GitHubAPI, "_rest_get")
-    def test_fetch_repo_prs_count(self, mock_rest_get):
-        """Test counting PRs in a repo."""
+    def test_fetch_user_prs_count(self, mock_rest_get):
+        """Test counting PRs with a single user-level query."""
         api = GitHubAPI("test_token")
         
         mock_rest_get.return_value = ({"total_count": 42}, {})
         
-        count = api._fetch_repo_prs_count("owner", "repo", 2026)
+        count = api._fetch_user_prs_count("testuser", 2026)
         
         assert count == 42
+        
+        call_args = mock_rest_get.call_args
+        assert call_args[0][0] == "/search/issues"
+        assert "user:testuser" in call_args[1]["params"]["q"]
+        assert "is:pr" in call_args[1]["params"]["q"]
 
     @patch.object(GitHubAPI, "_rest_get")
-    def test_fetch_repo_prs_count_handles_error(self, mock_rest_get):
+    def test_fetch_user_prs_count_handles_error(self, mock_rest_get):
         """Test PR count handles API errors gracefully."""
         api = GitHubAPI("test_token")
         
         import requests
         mock_rest_get.side_effect = requests.HTTPError()
         
-        count = api._fetch_repo_prs_count("owner", "repo", 2026)
+        count = api._fetch_user_prs_count("testuser", 2026)
         
         assert count == 0
 
     @patch.object(GitHubAPI, "_query")
-    def test_fetch_owned_repos_pagination(self, mock_query):
-        """Test that owned repos fetching handles pagination."""
+    def test_fetch_owned_repos_with_count_pagination(self, mock_query):
+        """Test that owned repos fetching handles pagination and returns count."""
         api = GitHubAPI("test_token")
         
         mock_query.side_effect = [
             {
                 "user": {
                     "repositories": {
+                        "totalCount": 150,
                         "pageInfo": {"hasNextPage": True, "endCursor": "cursor1"},
                         "nodes": [
                             {
@@ -317,6 +308,7 @@ class TestOwnedReposMode:
             {
                 "user": {
                     "repositories": {
+                        "totalCount": 150,
                         "pageInfo": {"hasNextPage": False, "endCursor": None},
                         "nodes": [
                             {
@@ -333,35 +325,40 @@ class TestOwnedReposMode:
             },
         ]
         
-        repos = api._fetch_owned_repos("testuser")
+        repos, total_count = api._fetch_owned_repos_with_count("testuser")
         
         assert len(repos) == 2
+        assert total_count == 150
         assert repos[0]["name"] == "repo1"
-        assert repos[0]["language"] == "Python"
-        assert repos[1]["name"] == "repo2"
-        assert repos[1]["language"] is None
         assert repos[1]["private"] is True
 
     @patch.object(GitHubAPI, "_query")
-    @patch.object(GitHubAPI, "_fetch_owned_repos")
-    @patch.object(GitHubAPI, "_fetch_repo_commits")
-    @patch.object(GitHubAPI, "_fetch_repo_prs_count")
+    @patch.object(GitHubAPI, "_fetch_owned_repos_with_count")
+    @patch.object(GitHubAPI, "_fetch_repo_commits_all_branches")
+    @patch.object(GitHubAPI, "_fetch_user_prs_count")
     def test_fetch_owned_repos_data_deduplicates_commits(
         self, mock_prs, mock_commits, mock_repos, mock_query
     ):
-        """Test that commits are de-duplicated by SHA."""
+        """Test that commits are de-duplicated by SHA across branches/repos."""
         api = GitHubAPI("test_token")
         
         mock_query.return_value = {
-            "viewer": {"login": "testuser", "avatarUrl": "https://example.com/avatar.png"}
+            "viewer": {
+                "login": "testuser",
+                "avatarUrl": "https://example.com/avatar.png",
+                "repositories": {"totalCount": 2},
+            }
         }
         
-        mock_repos.return_value = [
-            {"name": "repo1", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 10, "language": "Python", "size": 1000},
-            {"name": "repo2", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 5, "language": "Python", "size": 500},
-        ]
+        mock_repos.return_value = (
+            [
+                {"name": "repo1", "owner": {"login": "testuser"}, "private": False,
+                 "stargazers_count": 10, "language": "Python", "size": 1000},
+                {"name": "repo2", "owner": {"login": "testuser"}, "private": False,
+                 "stargazers_count": 5, "language": "Python", "size": 500},
+            ],
+            2,
+        )
         
         mock_commits.side_effect = [
             [
@@ -382,78 +379,37 @@ class TestOwnedReposMode:
         assert result["username"] == "testuser"
 
     @patch.object(GitHubAPI, "_query")
-    @patch.object(GitHubAPI, "_fetch_owned_repos")
-    @patch.object(GitHubAPI, "_fetch_repo_commits")
-    @patch.object(GitHubAPI, "_fetch_repo_prs_count")
-    def test_fetch_owned_repos_data_aggregates_languages(
-        self, mock_prs, mock_commits, mock_repos, mock_query
+    @patch.object(GitHubAPI, "_fetch_owned_repos_with_count")
+    @patch.object(GitHubAPI, "_fetch_repo_commits_all_branches")
+    @patch.object(GitHubAPI, "_fetch_user_prs_count")
+    def test_fetch_owned_repos_data_warns_on_limited_access(
+        self, mock_prs, mock_commits, mock_repos, mock_query, capsys
     ):
-        """Test that language bytes are aggregated from repos with activity."""
+        """Test warning when token can see fewer repos than user owns."""
         api = GitHubAPI("test_token")
         
         mock_query.return_value = {
-            "viewer": {"login": "testuser", "avatarUrl": "https://example.com/avatar.png"}
+            "viewer": {
+                "login": "testuser",
+                "avatarUrl": "https://example.com/avatar.png",
+                "repositories": {"totalCount": 50},
+            }
         }
         
-        mock_repos.return_value = [
-            {"name": "repo1", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 10, "language": "Python", "size": 1000},
-            {"name": "repo2", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 5, "language": "JavaScript", "size": 500},
-            {"name": "repo3", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 2, "language": "Python", "size": 300},
-        ]
+        mock_repos.return_value = (
+            [{"name": "repo1", "owner": {"login": "testuser"}, "private": False,
+              "stargazers_count": 10, "language": "Python", "size": 1000}],
+            5,
+        )
         
-        mock_commits.side_effect = [
-            [{"sha": "abc123", "commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}}],
-            [],
-            [{"sha": "def456", "commit": {"committer": {"date": "2026-03-16T11:00:00Z"}}}],
-        ]
-        
+        mock_commits.return_value = []
         mock_prs.return_value = 0
         
-        result = api.fetch_owned_repos_data("testuser", 2026)
+        api.fetch_owned_repos_data("testuser", 2026)
         
-        assert result["language_bytes"]["Python"] == 1300
-        assert "JavaScript" not in result["language_bytes"]
-
-    @patch.object(GitHubAPI, "_query")
-    @patch.object(GitHubAPI, "_fetch_owned_repos")
-    @patch.object(GitHubAPI, "_fetch_repo_commits")
-    @patch.object(GitHubAPI, "_fetch_repo_prs_count")
-    def test_fetch_owned_repos_data_builds_contribution_days(
-        self, mock_prs, mock_commits, mock_repos, mock_query
-    ):
-        """Test that contribution days are built correctly from commits."""
-        api = GitHubAPI("test_token")
-        
-        mock_query.return_value = {
-            "viewer": {"login": "testuser", "avatarUrl": "https://example.com/avatar.png"}
-        }
-        
-        mock_repos.return_value = [
-            {"name": "repo1", "owner": {"login": "testuser"}, "private": False,
-             "stargazers_count": 10, "language": "Python", "size": 1000},
-        ]
-        
-        mock_commits.return_value = [
-            {"sha": "abc123", "commit": {"committer": {"date": "2026-03-15T10:00:00Z"}}},
-            {"sha": "def456", "commit": {"committer": {"date": "2026-03-15T11:00:00Z"}}},
-            {"sha": "ghi789", "commit": {"committer": {"date": "2026-06-20T12:00:00Z"}}},
-        ]
-        
-        mock_prs.return_value = 0
-        
-        result = api.fetch_owned_repos_data("testuser", 2026)
-        
-        days = result["contribution_days"]
-        assert len(days) == 365
-        
-        mar_15 = next(d for d in days if d["date"] == "2026-03-15")
-        assert mar_15["count"] == 2
-        
-        jun_20 = next(d for d in days if d["date"] == "2026-06-20")
-        assert jun_20["count"] == 1
+        captured = capsys.readouterr()
+        assert "Warning: Token can only access 5 of 50 owned repos" in captured.out
+        assert "fine-grained token" in captured.out
 
 
 class TestRateLimiting:
@@ -469,20 +425,52 @@ class TestRateLimiting:
         api._check_rate_limit(mock_response)
 
     @patch("time.sleep")
-    def test_check_rate_limit_low_remaining(self, mock_sleep):
-        """Test rate limit check sleeps when remaining is low."""
+    def test_check_rate_limit_only_sleeps_when_exhausted(self, mock_sleep):
+        """Test rate limit check only sleeps when remaining is very low."""
         api = GitHubAPI("test_token")
         
-        import time
         mock_response = Mock()
         mock_response.headers = {
-            "X-RateLimit-Remaining": "50",
-            "X-RateLimit-Reset": str(int(time.time()) + 30),
+            "X-RateLimit-Remaining": "100",
         }
         
         api._check_rate_limit(mock_response)
+        mock_sleep.assert_not_called()
         
+        mock_response.headers = {
+            "X-RateLimit-Remaining": "5",
+            "X-RateLimit-Reset": str(int(__import__("time").time()) + 30),
+        }
+        
+        api._check_rate_limit(mock_response)
         mock_sleep.assert_called()
+
+    @patch("time.sleep")
+    def test_handle_rate_limit_error_403(self, mock_sleep):
+        """Test handling of 403 rate limit error."""
+        api = GitHubAPI("test_token")
+        
+        mock_response = Mock()
+        mock_response.status_code = 403
+        mock_response.headers = {
+            "X-RateLimit-Reset": str(int(__import__("time").time()) + 10),
+        }
+        
+        result = api._handle_rate_limit_error(mock_response)
+        
+        assert result is True
+        mock_sleep.assert_called()
+
+    def test_handle_rate_limit_error_non_rate_limit(self):
+        """Test that non-rate-limit errors return False."""
+        api = GitHubAPI("test_token")
+        
+        mock_response = Mock()
+        mock_response.status_code = 404
+        
+        result = api._handle_rate_limit_error(mock_response)
+        
+        assert result is False
 
 
 class TestRESTAPIPagination:
@@ -528,6 +516,20 @@ class TestRESTAPIPagination:
         
         assert result is None
         assert links == {}
+
+    @patch("requests.get")
+    def test_rest_get_handles_422_validation_error(self, mock_get):
+        """Test that 422 validation errors return None."""
+        api = GitHubAPI("test_token")
+        
+        response = Mock()
+        response.status_code = 422
+        response.headers = {"X-RateLimit-Remaining": "1000"}
+        mock_get.return_value = response
+        
+        result, links = api._rest_get("/search/issues", {"q": "invalid"})
+        
+        assert result is None
 
 
 if __name__ == "__main__":

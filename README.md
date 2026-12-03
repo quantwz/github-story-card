@@ -50,12 +50,14 @@ python -m storycard --user quantwz --year 2026 --scope owned-repos --out card.pn
 
 This mode:
 - Lists all repositories where you are the owner (public + private)
-- Counts **all commits** in the target year across **all branches**
-- Includes commits by **any author** (you, bots, Cursor agents, collaborators)
+- Scans **all branches** in each repo (not just default branch)
+- Skips branches whose head commit is older than the year start (optimization)
+- Counts **all commits** in the target year by **any author** (you, bots, Cursor agents, collaborators)
 - De-duplicates commits by SHA (same commit in multiple branches = 1 commit)
 - Builds the contribution grid, peak month, best weekday, and streak from these commits
-- Counts all PRs opened in your repos (by any author)
+- Counts all PRs opened in your repos with a single efficient query
 - Sums stars across all your owned repos
+- Warns if your token can only access a subset of your repos (e.g., fine-grained token)
 
 ### Options
 
