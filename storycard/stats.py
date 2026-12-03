@@ -130,38 +130,6 @@ def compute_top_languages(language_bytes: dict[str, int], top_n: int = 3) -> lis
     return [lang for lang, _ in sorted_langs[:top_n]]
 
 
-def compute_percentile(total_commits: int) -> int:
-    """
-    Estimate the user's percentile ranking based on commits.
-    
-    This is a rough estimate based on typical GitHub activity distributions.
-    
-    Args:
-        total_commits: Total number of commits in the year
-        
-    Returns:
-        Estimated percentile (1-100, where 1 is top 1%)
-    """
-    if total_commits >= 2000:
-        return 1
-    elif total_commits >= 1000:
-        return 5
-    elif total_commits >= 500:
-        return 10
-    elif total_commits >= 200:
-        return 20
-    elif total_commits >= 100:
-        return 30
-    elif total_commits >= 50:
-        return 50
-    elif total_commits >= 20:
-        return 70
-    elif total_commits >= 5:
-        return 85
-    else:
-        return 95
-
-
 def compute_contribution_grid(contribution_days: list[dict]) -> list[list[int]]:
     """
     Create a contribution grid for visualization (52 weeks x 7 days).
@@ -240,7 +208,6 @@ def compute_stats(raw_data: dict[str, Any], show_repos: bool = False) -> dict[st
         "best_day": compute_best_day(contribution_days),
         "best_month": compute_best_month(contribution_days),
         "top_languages": compute_top_languages(language_bytes),
-        "percentile": compute_percentile(total_commits),
         "stars_earned": raw_data.get("stars_this_year", 0),
         "total_stars": raw_data.get("total_stars", 0),
         "contribution_grid": compute_contribution_grid(contribution_days),

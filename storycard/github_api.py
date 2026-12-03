@@ -81,15 +81,6 @@ class GitHubAPI:
                     }
                   }
                 }
-                defaultBranchRef {
-                  target {
-                    ... on Commit {
-                      history(first: 0, since: $from, until: $to) {
-                        totalCount
-                      }
-                    }
-                  }
-                }
               }
             }
             starredRepositories {

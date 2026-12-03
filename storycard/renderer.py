@@ -21,8 +21,6 @@ GRID_LEVEL_COLORS = [
     (120, 230, 130),
     (180, 240, 180),
 ]
-BADGE_BG_COLOR = (0, 0, 0)
-BADGE_TEXT_COLOR = (255, 255, 255)
 AVATAR_BG_COLOR = (255, 255, 255)
 LINE_COLOR = (30, 180, 80)
 
@@ -119,18 +117,18 @@ def render_card(stats: dict[str, Any], output_path: str):
     img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), BG_COLOR)
     draw = ImageDraw.Draw(img)
     
-    font_title = get_font(72, bold=True)
-    font_subtitle = get_font(32)
-    font_section = get_font(24)
-    font_value = get_font(42, bold=True)
-    font_small = get_font(28)
-    font_number = get_font(140, bold=True)
-    font_badge = get_font(24, bold=True)
+    font_title = get_font(80, bold=True)
+    font_subtitle = get_font(36)
+    font_section = get_font(28)
+    font_value = get_font(48, bold=True)
+    font_small = get_font(32)
+    font_number = get_font(160, bold=True)
+    font_label_small = get_font(26)
     
-    padding = 50
-    y = padding
+    padding = 60
+    y = padding + 20
     
-    avatar_size = 100
+    avatar_size = 120
     avatar = download_avatar(stats.get("avatar_url"), avatar_size)
     if avatar is None:
         avatar = create_placeholder_avatar(avatar_size)
@@ -142,48 +140,28 @@ def render_card(stats: dict[str, Any], output_path: str):
     img.paste(avatar_bg, (avatar_x - 5, avatar_y - 5))
     img.paste(avatar, (avatar_x, avatar_y), avatar if avatar.mode == "RGBA" else None)
     
-    text_x = avatar_x + avatar_size + 30
+    text_x = avatar_x + avatar_size + 40
     draw.text(
-        (text_x, y),
+        (text_x, y + 10),
         f"My {stats['year']}",
         font=font_title,
         fill=TEXT_COLOR,
     )
     
     draw.text(
-        (text_x, y + 75),
+        (text_x, y + 90),
         f"@{stats['username']}",
         font=font_subtitle,
         fill=TEXT_COLOR,
     )
     
-    badge_text = f"Top {stats['percentile']}%"
-    badge_bbox = draw.textbbox((0, 0), badge_text, font=font_badge)
-    badge_width = badge_bbox[2] - badge_bbox[0] + 30
-    badge_height = badge_bbox[3] - badge_bbox[1] + 16
-    badge_x = CARD_WIDTH - padding - badge_width
-    badge_y = y + 20
-    
-    draw_rounded_rect(
-        draw,
-        (badge_x, badge_y, badge_x + badge_width, badge_y + badge_height),
-        radius=15,
-        fill=BADGE_BG_COLOR,
-    )
-    draw.text(
-        (badge_x + 15, badge_y + 8),
-        badge_text,
-        font=font_badge,
-        fill=BADGE_TEXT_COLOR,
-    )
-    
-    y += 150
+    y += 180
     
     grid = stats.get("contribution_grid", [])
     if grid:
         grid_x = padding
-        grid_y = y + 20
-        cell_size = 15
+        grid_y = y + 30
+        cell_size = 16
         cell_gap = 3
         
         num_weeks = min(len(grid), 52)
@@ -198,57 +176,59 @@ def render_card(stats: dict[str, Any], output_path: str):
                     fill=color,
                 )
         
-        y = grid_y + 7 * (cell_size + cell_gap) + 40
+        y = grid_y + 7 * (cell_size + cell_gap) + 60
     
-    section_y = y + 20
+    section_y = y + 30
     
     draw.text((padding, section_y), "TOP LANGUAGES", font=font_section, fill=TEXT_COLOR)
     
     languages = stats.get("top_languages", [])
     for i, lang in enumerate(languages[:3]):
-        lang_y = section_y + 40 + i * 50
+        lang_y = section_y + 50 + i * 60
         draw.text((padding, lang_y), f"{i + 1}", font=font_small, fill=TEXT_COLOR)
-        draw.text((padding + 30, lang_y), lang, font=font_value, fill=TEXT_COLOR)
+        draw.text((padding + 40, lang_y), lang, font=font_value, fill=TEXT_COLOR)
     
-    peak_x = CARD_WIDTH // 2 + 20
+    peak_x = CARD_WIDTH // 2 + 40
     draw.text((peak_x, section_y), "PEAK MOMENTS", font=font_section, fill=TEXT_COLOR)
     
-    draw.text((peak_x, section_y + 40), stats.get("best_month", "January"), font=font_value, fill=TEXT_COLOR)
-    draw.text((peak_x, section_y + 85), "Best month", font=font_small, fill=TEXT_COLOR)
+    draw.text((peak_x, section_y + 50), stats.get("best_month", "January"), font=font_value, fill=TEXT_COLOR)
+    draw.text((peak_x, section_y + 100), "Best month", font=font_label_small, fill=TEXT_COLOR)
     
-    draw.text((peak_x, section_y + 130), stats.get("best_day", "Mondays"), font=font_value, fill=TEXT_COLOR)
-    draw.text((peak_x, section_y + 175), "Best day", font=font_small, fill=TEXT_COLOR)
+    draw.text((peak_x, section_y + 150), stats.get("best_day", "Mondays"), font=font_value, fill=TEXT_COLOR)
+    draw.text((peak_x, section_y + 200), "Best day", font=font_label_small, fill=TEXT_COLOR)
     
-    y = section_y + 250
+    y = section_y + 280
     
     stats_data = [
         ("COMMITS", str(stats.get("total_commits", 0))),
         ("DAY STREAK", str(stats.get("longest_streak", 0))),
         ("STARS EARNED", str(stats.get("stars_earned", 0))),
+        ("PULL REQUESTS", str(stats.get("pull_requests", 0))),
+        ("CODE REVIEWS", str(stats.get("reviews", 0))),
     ]
     
     for label, value in stats_data:
         draw.line([(padding, y), (CARD_WIDTH - padding, y)], fill=LINE_COLOR, width=2)
-        y += 30
+        y += 35
         
         draw.text((padding, y), label, font=font_section, fill=TEXT_COLOR)
         
         value_bbox = draw.textbbox((0, 0), value, font=font_number)
         value_width = value_bbox[2] - value_bbox[0]
         draw.text(
-            (CARD_WIDTH - padding - value_width, y - 20),
+            (CARD_WIDTH - padding - value_width, y - 25),
             value,
             font=font_number,
             fill=TEXT_COLOR,
         )
         
-        y += 150
+        y += 185
     
-    footer_y = CARD_HEIGHT - 60
+    footer_y = CARD_HEIGHT - 70
     draw.text(
         (padding, footer_y),
-        "Generated by storycard",
-        font=font_small,
+        "Generated with storycard",
+        font=font_label_small,
         fill=TEXT_COLOR,
     )
     

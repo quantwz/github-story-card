@@ -6,7 +6,6 @@ from storycard.stats import (
     compute_best_day,
     compute_best_month,
     compute_top_languages,
-    compute_percentile,
     compute_contribution_grid,
     compute_stats,
 )
@@ -164,28 +163,6 @@ class TestComputeTopLanguages:
         languages = {"Python": 500, "Go": 300}
         result = compute_top_languages(languages, top_n=5)
         assert result == ["Python", "Go"]
-
-
-class TestComputePercentile:
-    """Tests for compute_percentile function."""
-
-    def test_zero_commits(self):
-        assert compute_percentile(0) == 95
-
-    def test_few_commits(self):
-        assert compute_percentile(5) == 85
-
-    def test_moderate_commits(self):
-        assert compute_percentile(100) == 30
-
-    def test_high_commits(self):
-        assert compute_percentile(500) == 10
-
-    def test_very_high_commits(self):
-        assert compute_percentile(1000) == 5
-
-    def test_exceptional_commits(self):
-        assert compute_percentile(2000) == 1
 
 
 class TestComputeContributionGrid:
