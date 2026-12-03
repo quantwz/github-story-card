@@ -1,0 +1,56 @@
+name: Generate Story Card
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: 'GitHub username'
+        required: true
+        type: string
+      year:
+        description: 'Year to generate stats for'
+        required: false
+        default: '2026'
+        type: string
+      scope:
+        description: 'Data scope'
+        required: false
+        default: 'contributions'
+        type: choice
+        options:
+          - contributions
+          - owned-repos
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      
+      - name: Generate story card
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          python -m storycard \
+            --user "${{ inputs.username }}" \
+            --year "${{ inputs.year }}" \
+            --scope "${{ inputs.scope }}" \
+            --out card.png
+      
+      - name: Upload card as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-card-${{ inputs.username }}-${{ inputs.year }}-${{ inputs.scope }}
+          path: card.png
+          retention-days: 30
