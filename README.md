@@ -38,6 +38,25 @@ Generate a card with synthetic demo data:
 python -m storycard --user yourname --year 2026 --out card.png --demo
 ```
 
+### Counting Bot/Agent Commits (`--scope owned-repos`)
+
+By default, storycard uses GitHub's contribution graph which only credits commits to the actual commit author. If you use Cursor agents, GitHub bots, or other automation that commits on your behalf, those commits won't appear on your card.
+
+Use `--scope owned-repos` to count **all commits** in repositories you own:
+
+```bash
+python -m storycard --user quantwz --year 2026 --scope owned-repos --out card.png
+```
+
+This mode:
+- Lists all repositories where you are the owner (public + private)
+- Counts **all commits** in the target year across **all branches**
+- Includes commits by **any author** (you, bots, Cursor agents, collaborators)
+- De-duplicates commits by SHA (same commit in multiple branches = 1 commit)
+- Builds the contribution grid, peak month, best weekday, and streak from these commits
+- Counts all PRs opened in your repos (by any author)
+- Sums stars across all your owned repos
+
 ### Options
 
 | Option | Description |
@@ -45,8 +64,16 @@ python -m storycard --user yourname --year 2026 --out card.png --demo
 | `--user USERNAME` | GitHub username (required) |
 | `--year YEAR` | Year to generate stats for (default: 2026) |
 | `--out FILE` | Output file path (default: card.png) |
+| `--scope MODE` | `contributions` (default) or `owned-repos` - see below |
 | `--show-public-repos` | Show top public repositories on the card |
 | `--demo` | Use demo data instead of fetching from GitHub |
+
+#### Scope Modes
+
+| Mode | What it counts |
+|------|----------------|
+| `contributions` | Commits credited to your GitHub contribution graph (default) |
+| `owned-repos` | ALL commits in repos you own, by any author including bots/agents |
 
 ## GitHub Token Setup
 
@@ -57,9 +84,9 @@ To fetch your real GitHub data (including private contributions), you need a per
 For **public contributions only**:
 - `read:user` - Read user profile data
 
-For **private contributions** (recommended):
+For **private contributions** and `--scope owned-repos` (recommended):
 - `read:user` - Read user profile data
-- `repo` - Access repository data (needed for private contribution counts)
+- `repo` - Access repository data (needed for private repos and commit history)
 
 ### Creating a Token
 
@@ -80,6 +107,7 @@ export GITHUB_TOKEN=ghp_your_token_here
 - **No private repository names** are ever displayed or logged
 - Private contribution counts are included in totals but not itemized
 - The `--show-public-repos` flag only shows public repositories you own
+- In `--scope owned-repos` mode, private repos are processed but never named
 
 Your token is only used to fetch data from GitHub's API and is never stored, logged, or transmitted elsewhere.
 

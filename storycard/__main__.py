@@ -10,6 +10,10 @@ from .renderer import render_card
 from .demo import get_demo_data
 
 
+SCOPE_CONTRIBUTIONS = "contributions"
+SCOPE_OWNED_REPOS = "owned-repos"
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="storycard",
@@ -30,6 +34,17 @@ def main():
         "--out",
         default="card.png",
         help="Output file path (default: card.png)",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=[SCOPE_CONTRIBUTIONS, SCOPE_OWNED_REPOS],
+        default=SCOPE_CONTRIBUTIONS,
+        help=(
+            f"Data scope: '{SCOPE_CONTRIBUTIONS}' counts commits credited to your "
+            f"GitHub contribution graph (default); '{SCOPE_OWNED_REPOS}' counts ALL "
+            "commits in repos you own by any author including bots/agents, across "
+            "all branches, de-duplicated by SHA"
+        ),
     )
     parser.add_argument(
         "--show-public-repos",
@@ -60,9 +75,15 @@ def main():
             )
             sys.exit(1)
 
-        print(f"Fetching GitHub data for @{args.user} ({args.year})...")
         api = GitHubAPI(token)
-        raw_data = api.fetch_user_data(args.user, args.year)
+
+        if args.scope == SCOPE_OWNED_REPOS:
+            print(f"Fetching owned-repos data for @{args.user} ({args.year})...")
+            print("  (counting ALL commits by any author, including bots/agents)")
+            raw_data = api.fetch_owned_repos_data(args.user, args.year)
+        else:
+            print(f"Fetching contribution data for @{args.user} ({args.year})...")
+            raw_data = api.fetch_user_data(args.user, args.year)
 
     print("Computing statistics...")
     stats = compute_stats(raw_data, show_repos=args.show_public_repos)
